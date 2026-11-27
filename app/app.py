@@ -17,7 +17,7 @@ import plotly.express as px
 import streamlit as st
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from src import analytics, anomaly, config as C, ingest, llm, model, monitor  # noqa: E402
+from src import analytics, anomaly, config as C, formatting, ingest, llm, model, monitor  # noqa: E402
 
 st.set_page_config(page_title="Credit Risk Portfolio Monitor", page_icon="📊", layout="wide")
 
@@ -231,17 +231,39 @@ def load_model():
     return joblib.load(C.MODEL)
 
 
-def get_llm_config() -> tuple[str | None, str]:
-    for env_key, provider in [("GROQ_API_KEY", "groq"), ("ANTHROPIC_API_KEY", "anthropic")]:
+def get_llm_config() -> tuple[str | None, str, str | None, str | None]:
+    for env_key, provider in [
+        ("LLM_API_KEY", "groq"),
+        ("GROQ_API_KEY", "groq"),
+        ("ANTHROPIC_API_KEY", "anthropic"),
+    ]:
         if os.getenv(env_key):
-            return os.getenv(env_key), provider
+            model = (
+                os.getenv("GROQ_MODEL") or os.getenv("LLM_MODEL")
+                if provider == "groq" else os.getenv("LLM_MODEL")
+            )
+            return os.getenv(env_key), provider, os.getenv("LLM_BASE_URL"), model
 
     secret_files = [Path.home() / ".streamlit" / "secrets.toml", C.ROOT / ".streamlit" / "secrets.toml"]
     if any(path.is_file() for path in secret_files):
-        for secret_key, provider in [("GROQ_API_KEY", "groq"), ("ANTHROPIC_API_KEY", "anthropic")]:
+        for secret_key, provider in [
+            ("LLM_API_KEY", "groq"),
+            ("GROQ_API_KEY", "groq"),
+            ("ANTHROPIC_API_KEY", "anthropic"),
+        ]:
             if st.secrets.get(secret_key):
-                return st.secrets[secret_key], provider
-    return None, "groq"
+                model = (
+                    st.secrets.get("GROQ_MODEL") or st.secrets.get("LLM_MODEL")
+                    if provider == "groq" else st.secrets.get("LLM_MODEL")
+                )
+                return (
+                    st.secrets[secret_key],
+                    provider,
+                    st.secrets.get("LLM_BASE_URL"),
+                    model,
+                )
+    model = os.getenv("GROQ_MODEL") or os.getenv("LLM_MODEL")
+    return None, "groq", os.getenv("LLM_BASE_URL"), model
 
 
 def load_decisions() -> pd.DataFrame:
@@ -287,7 +309,7 @@ for col, sel in [("loan_type", f_loan), ("employment_type", f_emp), ("region", f
     if sel:
         F = F[F[col].isin(sel)]
 st.sidebar.metric("Accounts in view", f"{len(F):,} / {len(D):,}")
-key, provider = get_llm_config()
+key, provider, base_url, configured_model = get_llm_config()
 st.sidebar.divider()
 llm_status = f"{provider.title()} API key found" if key else "no API key - rule-based fallback"
 st.sidebar.caption(f"LLM status: {llm_status}")
@@ -325,6 +347,11 @@ with tabs[0]:
                   delta_color="inverse", help="Change relative to the full portfolio.")
         k4.metric("Defaulted exposure", f"${F.loc[F.target_default == 1].loan_amount.sum() / 1e6:,.1f}M")
         k5.metric("Avg model PD", f"{100 * F.pd_gbm.mean():.1f}%")
+
+        st.subheader("Collections recovery")
+        recovery, covered = st.columns(2)
+        recovery.metric("Total recovered", f"${COL.amount_recovered.sum():,.2f}")
+        covered.metric("Accounts covered", f"{COL.account_id.nunique():,}")
 
         c1, c2 = st.columns([3, 2])
         with c1:
@@ -403,7 +430,7 @@ with tabs[1]:
         m1, m2, m3, m4 = st.columns(4)
         m1.metric("Model PD (gradient boosting)", f"{100 * r.pd_gbm:.1f}%")
         m2.metric("Risk band", r.risk_band)
-        m3.metric("Risk percentile", f"{100 * r.score_rank_pct:.0f}th")
+        m3.metric("Risk percentile", formatting.ordinal(round(100 * r.score_rank_pct)))
         m4.metric("Actual outcome", "Defaulted" if r.target_default == 1 else "Performing")
         st.caption(f"Baseline logistic regression PD: {100 * r.pd_lr:.1f}%. Scores are out-of-fold (the model "
                    "never saw this account's label when scoring it).")
@@ -544,7 +571,7 @@ logged with time and reviewer so dismissal rates can be tracked and the threshol
 # ===================================================================== 4
 with tabs[3]:
     st.subheader("AI assistant: Ask the Portfolio")
-    mode = (f"{provider.title()} ({llm.model_for_provider(provider)})" if key
+    mode = (f"{provider.title()} ({configured_model or llm.model_for_provider(provider)})" if key
             else "rule-based fallback (no API key set)")
     st.caption(f"Current mode: {mode}")
     with st.expander("How this feature works - trigger, false positive, false negative, human step"):
@@ -583,7 +610,8 @@ model. Anything used in a credit decision should be checked against the dashboar
     st.caption("Type naturally. Press Enter or choose Ask to send; answers use portfolio data only.")
     if submitted and q.strip():
         with st.spinner("Thinking..."):
-            res = llm.ask(q, FACTS, api_key=key, provider=provider)
+            res = llm.ask(q, FACTS, api_key=key, model=configured_model, provider=provider,
+                          base_url=base_url)
         if res["status"] == "declined":
             st.warning(res["answer"])
         else:

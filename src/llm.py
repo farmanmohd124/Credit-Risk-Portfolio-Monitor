@@ -18,19 +18,29 @@ from __future__ import annotations
 import json
 import os
 import re
-import urllib.error
-import urllib.request
 
 import pandas as pd
+from openai import OpenAI
 
-DEFAULT_MODEL = os.getenv("LLM_MODEL", "claude-sonnet-5-5")
-GROQ_DEFAULT_MODEL = "llama-3.3-70b-versatile"
+GROQ_DEFAULT_MODEL = "openai/gpt-oss-20b"
+GROQ_DEFAULT_BASE_URL = "https://api.groq.com/openai/v1"
 
 
 def model_for_provider(provider: str) -> str:
     if provider == "groq":
         return os.getenv("GROQ_MODEL") or os.getenv("LLM_MODEL") or GROQ_DEFAULT_MODEL
     return os.getenv("LLM_MODEL", "claude-sonnet-5-5")
+
+
+def base_url_for_provider(provider: str, configured_base_url: str | None = None) -> str | None:
+    if provider != "groq":
+        return None
+    base_url = (configured_base_url or os.getenv("LLM_BASE_URL") or GROQ_DEFAULT_BASE_URL).rstrip("/")
+    endpoint_suffix = "/chat/completions"
+    if base_url.endswith(endpoint_suffix):
+        base_url = base_url[:-len(endpoint_suffix)]
+    return base_url
+
 
 SYSTEM_PROMPT = """You are the data assistant inside a credit-risk monitoring dashboard.
 You are given FACT TABLES (each with an id such as T3 and a name). They are the ONLY source of truth.
@@ -105,26 +115,25 @@ def verify_numbers(answer: str, facts_text: str) -> list[str]:
 
 # ------------------------------------------------------------ LLM caller
 def _call_llm(question: str, facts_text: str, api_key: str, model: str, client=None,
-              provider: str = "anthropic") -> str:
+              provider: str = "anthropic", base_url: str | None = None) -> str:
     prompt = f"FACT TABLES:\n{facts_text}\n\nQUESTION: {question}"
     if provider == "groq":
-        request = urllib.request.Request(
-            "https://api.groq.com/openai/v1/chat/completions",
-            data=json.dumps({
-                "model": model,
-                "messages": [
-                    {"role": "system", "content": SYSTEM_PROMPT},
-                    {"role": "user", "content": prompt},
-                ],
-                "max_tokens": 500,
-                "temperature": 0,
-            }).encode("utf-8"),
-            headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
-            method="POST",
+        if client is None:
+            client = OpenAI(
+                api_key=api_key,
+                base_url=base_url_for_provider(provider, base_url),
+                timeout=30,
+            )
+        response = client.chat.completions.create(
+            model=model,
+            messages=[
+                {"role": "system", "content": SYSTEM_PROMPT},
+                {"role": "user", "content": prompt},
+            ],
+            max_tokens=500,
+            temperature=0,
         )
-        with urllib.request.urlopen(request, timeout=30) as response:
-            data = json.loads(response.read().decode("utf-8"))
-        return data["choices"][0]["message"]["content"]
+        return response.choices[0].message.content or ""
 
     if client is None:
         import anthropic
@@ -148,19 +157,7 @@ def _parse_json(text: str) -> dict:
 
 
 def _error_detail(error: Exception, api_key: str) -> str:
-    if isinstance(error, urllib.error.HTTPError):
-        message = None
-        try:
-            payload = json.loads(error.read().decode("utf-8"))
-            if isinstance(payload, dict):
-                detail = payload.get("error")
-                message = detail.get("message") if isinstance(detail, dict) else detail
-        except (json.JSONDecodeError, UnicodeDecodeError, OSError):
-            pass
-        message = str(message or error.reason)
-        detail = f"HTTP {error.code}: {message}"
-    else:
-        detail = str(error) or type(error).__name__
+    detail = str(error) or type(error).__name__
     if api_key:
         detail = detail.replace(api_key, "[redacted]")
     return detail.replace("\n", " ")[:240]
@@ -219,6 +216,14 @@ def rule_based_answer(question: str, facts: dict) -> dict:
     ids = fact_index(facts)
     if re.search(OFF_TOPIC, q):
         return _decline(facts)
+    if ("collections_summary" in facts
+            and re.search(r"\bcollections?\b|\brecovered\b|\brecovery\b", q)
+            and re.search(r"\bhow much\b|\btotal\b|\bamount\b|\brecovered\b|\brecovery\b", q)):
+        table = "collections_summary"
+        row = facts[table]["rows"][0]
+        return {"status": "answer", "mode": "rules", "sources": [ids[table]],
+                "answer": (f"Collections recovered ${row['total_recovered_usd']:,.2f} across "
+                           f"{row['accounts_covered']:,} accounts (source: {ids[table]} {table}).")}
     hits = []
     for rx, tbl in DIM_KEYWORDS:
         if tbl in facts and re.search(rx, q) and tbl not in hits:
@@ -283,7 +288,7 @@ def _decline(facts: dict) -> dict:
 
 # ------------------------------------------------------------------ public
 def ask(question: str, facts: dict, api_key: str | None = None, model: str | None = None,
-        client=None, provider: str | None = None) -> dict:
+        client=None, provider: str | None = None, base_url: str | None = None) -> dict:
     """Return {status, answer, sources, mode, unverified, note}."""
     question = (question or "").strip()
     if not question:
@@ -292,13 +297,17 @@ def ask(question: str, facts: dict, api_key: str | None = None, model: str | Non
     facts_text = facts_to_text(facts)
     ids = fact_index(facts)
     provider = provider or (
-        "groq" if os.getenv("GROQ_API_KEY") and api_key is None and client is None else "anthropic"
+        "groq" if (os.getenv("LLM_API_KEY") or os.getenv("GROQ_API_KEY"))
+        and api_key is None and client is None else "anthropic"
     )
-    key = api_key or os.getenv("GROQ_API_KEY" if provider == "groq" else "ANTHROPIC_API_KEY")
+    if provider == "groq":
+        key = api_key or os.getenv("LLM_API_KEY") or os.getenv("GROQ_API_KEY")
+    else:
+        key = api_key or os.getenv("ANTHROPIC_API_KEY")
     if key or client is not None:
         try:
             raw = _call_llm(question, facts_text, key or "", model or model_for_provider(provider),
-                            client=client, provider=provider)
+                            client=client, provider=provider, base_url=base_url)
             res = _parse_json(raw)
             res.setdefault("sources", [])
             res["mode"] = "llm"

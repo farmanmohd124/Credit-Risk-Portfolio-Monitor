@@ -1,11 +1,10 @@
-import io
 import json
-import urllib.error
+from types import SimpleNamespace
 
 import pandas as pd
 import pytest
 
-from src import config as C, ingest, llm, model, monitor
+from src import analytics, config as C, formatting, ingest, llm, model, monitor
 
 pytestmark = pytest.mark.skipif(not C.MASTER.exists(), reason="run `python -m src.build` first")
 
@@ -28,6 +27,37 @@ def test_no_leakage_columns_in_model():
 def test_metrics_sane():
     mt = json.loads(C.METRICS.read_text())
     assert 0.6 < mt["gbm"]["auc"] < 0.9 and abs(mt["gbm"]["gini"] - (2 * mt["gbm"]["auc"] - 1)) < 1e-3
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [(92, "92nd"), (100, "100th"), (1, "1st"), (23, "23rd"),
+     (11, "11th"), (12, "12th"), (13, "13th"), (21, "21st"), (22, "22nd"), (31, "31st")],
+)
+def test_ordinal_suffix(value, expected):
+    assert formatting.ordinal(value) == expected
+
+
+def test_collections_totals_are_exact_and_grounded(monkeypatch):
+    master = ingest.load_master()
+    scores = pd.read_csv(C.SCORES)
+    anomalies = pd.read_csv(C.ANOMALIES)
+    metrics = json.loads(C.METRICS.read_text())
+    importance = pd.read_csv(C.IMPORTANCE)
+    collections = pd.read_csv(C.RAW / "collections_events.csv")
+    facts = analytics.build_facts(master, scores, anomalies, metrics, importance, collections)
+
+    summary = facts["collections_summary"]["rows"][0]
+    action_rows = facts["collections_by_action"]["rows"]
+    assert summary == {"total_recovered_usd": 5748239.81, "accounts_covered": 4278}
+    assert sum(row["amount_recovered_usd"] for row in action_rows) == summary["total_recovered_usd"]
+
+    monkeypatch.delenv("LLM_API_KEY", raising=False)
+    monkeypatch.delenv("GROQ_API_KEY", raising=False)
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    result = llm.ask("How much was recovered in collections?", facts)
+    assert "$5,748,239.81" in result["answer"]
+    assert result["unverified"] == []
 
 
 def test_ks_perfect_and_random():
@@ -60,53 +90,58 @@ def test_llm_falls_back_on_api_error():
     assert r["mode"] == "rules" and "unavailable" in r["note"]
 
 
-def test_groq_request_uses_chat_completions(monkeypatch):
+def test_groq_request_uses_openai_client_and_llm_environment(monkeypatch):
     monkeypatch.delenv("GROQ_MODEL", raising=False)
-    monkeypatch.delenv("LLM_MODEL", raising=False)
-
-    class Response:
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *args):
-            return False
-
-        def read(self):
-            return json.dumps({"choices": [{"message": {"content":
-                '{"status":"declined","answer":"Not available from the tables.","sources":[]}'}}]}).encode()
+    monkeypatch.delenv("GROQ_API_KEY", raising=False)
+    monkeypatch.setenv("LLM_API_KEY", "test-key")
+    monkeypatch.setenv("LLM_BASE_URL", "https://api.groq.com/openai/v1/chat/completions")
+    monkeypatch.setenv("LLM_MODEL", "openai/gpt-oss-20b")
 
     captured = {}
 
-    def fake_urlopen(request, timeout):
-        captured["url"] = request.full_url
-        captured["authorization"] = request.get_header("Authorization")
-        captured["body"] = json.loads(request.data)
-        return Response()
+    class FakeCompletions:
+        def create(self, **kwargs):
+            captured["request"] = kwargs
+            return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(
+                content='{"status":"declined","answer":"Not available from the tables.","sources":[]}'
+            ))])
 
-    monkeypatch.setattr("urllib.request.urlopen", fake_urlopen)
+    class FakeOpenAI:
+        def __init__(self, *, api_key, base_url, timeout):
+            captured["api_key"] = api_key
+            captured["base_url"] = base_url
+            captured["timeout"] = timeout
+            self.chat = SimpleNamespace(completions=FakeCompletions())
+
+    monkeypatch.setattr(llm, "OpenAI", FakeOpenAI)
     f = json.loads(C.FACTS.read_text())
-    result = llm.ask("Question", f, api_key="test-key", provider="groq")
+    result = llm.ask("Question", f, base_url="https://api.groq.com/openai/v1/chat/completions")
 
     assert result["mode"] == "llm"
-    assert captured["url"] == "https://api.groq.com/openai/v1/chat/completions"
-    assert captured["authorization"] == "Bearer test-key"
-    assert captured["body"]["model"] == llm.GROQ_DEFAULT_MODEL
+    assert captured["api_key"] == "test-key"
+    assert captured["base_url"] == "https://api.groq.com/openai/v1"
+    assert captured["timeout"] == 30
+    assert captured["request"]["model"] == "openai/gpt-oss-20b"
+    assert captured["request"]["temperature"] == 0
+    assert captured["request"]["messages"][1]["content"].endswith("QUESTION: Question")
 
 
-def test_groq_http_error_is_described_without_exposing_key(monkeypatch):
+def test_groq_error_is_described_without_exposing_key():
     api_key = "test-key"
 
-    def reject_request(request, timeout):
-        body = json.dumps({"error": {"message": f"Invalid credential: {api_key}"}}).encode()
-        raise urllib.error.HTTPError(request.full_url, 401, "Unauthorized", None, io.BytesIO(body))
+    class Boom:
+        class chat:
+            class completions:
+                @staticmethod
+                def create(**kwargs):
+                    raise RuntimeError(f"HTTP 403: Forbidden: {api_key}")
 
-    monkeypatch.setattr("urllib.request.urlopen", reject_request)
     f = json.loads(C.FACTS.read_text())
     result = llm.ask("Which region has the lowest default rate?", f,
-                     api_key=api_key, provider="groq")
+                     api_key=api_key, provider="groq", client=Boom())
 
     assert result["mode"] == "rules"
-    assert "HTTP 401" in result["note"] and "[redacted]" in result["note"]
+    assert "HTTP 403" in result["note"] and "[redacted]" in result["note"]
     assert api_key not in result["note"]
 
 

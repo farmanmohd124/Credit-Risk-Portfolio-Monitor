@@ -106,9 +106,13 @@ def build_facts(df: pd.DataFrame, scores: pd.DataFrame, anomalies: pd.DataFrame,
                                       amount_recovered_usd=("amount_recovered", "sum"),
                                       payment_received_events=("outcome", lambda s: int((s == "Payment Received").sum()))
                                       ).reset_index()
-    ka["amount_recovered_usd"] = ka.amount_recovered_usd.round(0)
+    ka["amount_recovered_usd"] = ka.amount_recovered_usd.round(2)
     facts["collections_by_action"] = {"description": "Collections events, recoveries by action type.",
                                       "rows": _records(ka)}
+    facts["collections_summary"] = {
+        "description": "Total recovered amount and distinct accounts covered by collections events.",
+        "rows": [{"total_recovered_usd": round(float(k.amount_recovered.sum()), 2),
+                  "accounts_covered": int(k.account_id.nunique())}]}
     cov = d.assign(has_collections=np.where(d.co_n_events > 0, "Yes", "No"))
     facts["by_collections_coverage"] = {
         "description": "Accounts with vs without any collections event, and their default rate.",
