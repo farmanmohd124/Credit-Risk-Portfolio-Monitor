@@ -24,6 +24,10 @@ from openai import OpenAI
 
 GROQ_DEFAULT_MODEL = "openai/gpt-oss-20b"
 GROQ_DEFAULT_BASE_URL = "https://api.groq.com/openai/v1"
+OUT_OF_SCOPE_REPLY = (
+    "Hey, I can't answer questions outside this dashboard's data. Please rephrase your question "
+    "to focus on the credit-risk portfolio, such as defaults, exposure, collections, or account segments."
+)
 
 
 def model_for_provider(provider: str) -> str:
@@ -215,7 +219,7 @@ def rule_based_answer(question: str, facts: dict) -> dict:
     q = question.lower()
     ids = fact_index(facts)
     if re.search(OFF_TOPIC, q):
-        return _decline(facts)
+        return _decline()
     if ("collections_summary" in facts
             and re.search(r"\bcollections?\b|\brecovered\b|\brecovery\b", q)
             and re.search(r"\bhow much\b|\btotal\b|\bamount\b|\brecovered\b|\brecovery\b", q)):
@@ -236,7 +240,7 @@ def rule_based_answer(question: str, facts: dict) -> dict:
                     "answer": (f"The portfolio has {r['accounts']:,} loan accounts across {r['customers']:,} customers, "
                                f"{r['defaults']:,} defaults ({r['default_rate_pct']:.2f}%), and total exposure of "
                                f"${r['total_exposure_usd']:,.0f} (source: {ids['portfolio_overall']} portfolio_overall).")}
-        return _decline(facts)
+        return _decline()
 
     metric, mlabel = _metric(q)
     lowest = bool(re.search(r"lowest|least|smallest|best|safest|minimum", q))
@@ -278,12 +282,9 @@ def rule_based_answer(question: str, facts: dict) -> dict:
             "answer": f"{mlabel.capitalize()} by {label}: {lines} (source: {ids[name]} {name})."}
 
 
-def _decline(facts: dict) -> dict:
+def _decline() -> dict:
     return {"status": "declined", "mode": "rules", "sources": [],
-            "answer": ("I can't answer that from this portfolio data. I can answer questions about default rates, "
-                       "account counts and exposure by loan type, employment, income, region, age, city tier, channel, "
-                       "housing, education, sector or year; cross-cuts such as employment x income; model risk bands; "
-                       "missed payments; bureau write-offs; collections; and the anomaly review list.")}
+            "answer": OUT_OF_SCOPE_REPLY}
 
 
 # ------------------------------------------------------------------ public
@@ -311,6 +312,9 @@ def ask(question: str, facts: dict, api_key: str | None = None, model: str | Non
             res = _parse_json(raw)
             res.setdefault("sources", [])
             res["mode"] = "llm"
+            if res.get("status") == "declined":
+                res["answer"] = OUT_OF_SCOPE_REPLY
+                res["sources"] = []
             res["unverified"] = verify_numbers(res.get("answer", ""), facts_text) if res.get("status") == "answer" else []
             res["note"] = ""
             return res

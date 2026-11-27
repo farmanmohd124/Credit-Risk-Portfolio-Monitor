@@ -311,8 +311,8 @@ for col, sel in [("loan_type", f_loan), ("employment_type", f_emp), ("region", f
 st.sidebar.metric("Accounts in view", f"{len(F):,} / {len(D):,}")
 key, provider, base_url, configured_model = get_llm_config()
 st.sidebar.divider()
-llm_status = f"{provider.title()} API key found" if key else "no API key - rule-based fallback"
-st.sidebar.caption(f"LLM status: {llm_status}")
+assistant_status = "Ready" if key else "Rule-based fallback"
+st.sidebar.caption(f"AI assistant: {assistant_status}")
 
 st.markdown(f"""
 <section class="page-hero">
@@ -323,8 +323,8 @@ st.markdown(f"""
   </div>
   <div class="hero-side">
     <div class="hero-status"><span class="hero-status-dot"></span>
-      <div class="hero-status-copy"><small>AI ASSISTANT</small>
-        <strong>{provider.title() if key else "Rule-based mode"}</strong>
+      <div class="hero-status-copy"><small>DASHBOARD</small>
+        <strong>{"AI assistant ready" if key else "Rule-based assistant"}</strong>
       </div>
     </div>
     <div class="hero-stat"><strong>{len(D):,}</strong> accounts &nbsp;·&nbsp;
@@ -571,8 +571,7 @@ logged with time and reviewer so dismissal rates can be tracked and the threshol
 # ===================================================================== 4
 with tabs[3]:
     st.subheader("AI assistant: Ask the Portfolio")
-    mode = (f"{provider.title()} ({configured_model or llm.model_for_provider(provider)})" if key
-            else "rule-based fallback (no API key set)")
+    mode = "AI assistant" if key else "Rule-based fallback (no API key set)"
     st.caption(f"Current mode: {mode}")
     with st.expander("How this feature works - trigger, false positive, false negative, human step"):
         st.markdown("""

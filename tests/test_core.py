@@ -66,13 +66,37 @@ def test_ks_perfect_and_random():
 
 
 def test_llm_grounded_and_declines(monkeypatch):
+    monkeypatch.delenv("LLM_API_KEY", raising=False)
     monkeypatch.delenv("GROQ_API_KEY", raising=False)
     monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
     f = json.loads(C.FACTS.read_text())
     r = llm.ask("Which loan type has the highest default rate?", f)
     assert r["status"] == "answer" and "Mortgage" in r["answer"] and not r["unverified"]
-    assert llm.ask("What is the weather in Delhi?", f)["status"] == "declined"
+    declined = llm.ask("What is the weather in Delhi?", f)
+    assert declined["status"] == "declined"
+    assert declined["answer"] == (
+        "Hey, I can't answer questions outside this dashboard's data. Please rephrase your question "
+        "to focus on the credit-risk portfolio, such as defaults, exposure, collections, or account segments."
+    )
     assert llm.ask("Why do mortgages default?", f)["status"] == "declined"
+
+
+def test_llm_decline_uses_dashboard_guidance():
+    class Fake:
+        class messages:
+            @staticmethod
+            def create(**kwargs):
+                return SimpleNamespace(content=[SimpleNamespace(
+                    type="text",
+                    text='{"status":"declined","answer":"I cannot answer that.","sources":["T1"]}',
+                )])
+
+    facts = json.loads(C.FACTS.read_text())
+    result = llm.ask("What is the capital of France?", facts, api_key="test-key", client=Fake())
+
+    assert result["status"] == "declined"
+    assert result["answer"] == llm.OUT_OF_SCOPE_REPLY
+    assert result["sources"] == []
 
 
 def test_number_checker_flags_invented_figure():
