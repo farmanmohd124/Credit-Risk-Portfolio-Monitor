@@ -349,9 +349,10 @@ with tabs[0]:
         k5.metric("Avg model PD", f"{100 * F.pd_gbm.mean():.1f}%")
 
         st.subheader("Collections recovery")
+        filtered_collections = COL[COL.account_id.isin(F.account_id)]
         recovery, covered = st.columns(2)
-        recovery.metric("Total recovered", f"${COL.amount_recovered.sum():,.2f}")
-        covered.metric("Accounts covered", f"{COL.account_id.nunique():,}")
+        recovery.metric("Total recovered", f"${filtered_collections.amount_recovered.sum():,.2f}")
+        covered.metric("Accounts covered", f"{filtered_collections.account_id.nunique():,}")
 
         c1, c2 = st.columns([3, 2])
         with c1:

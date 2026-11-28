@@ -8,10 +8,10 @@ AI features: **Ask the Portfolio** (LLM, grounded in the data) and **Anomaly det
 ## Run it (3 commands)
 ```bash
 pip install -r requirements.txt
-python -m src.build && python -m src.make_docs      # ingest -> model -> anomalies -> fact sheet -> docs PDFs
+python -m src.build                                  # build data, model, anomalies, and fact sheet
 streamlit run app/app.py
 ```
-(If you skip step 2, the app builds everything automatically on first start, about 1 minute.)
+(If you skip step 2, the app builds the data and model automatically on first start.)
 
 Run the tests with `python -m pytest tests` (build first).
 
