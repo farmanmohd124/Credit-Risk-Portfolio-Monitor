@@ -150,7 +150,7 @@ def build_insights(facts: dict) -> list[dict]:
                      f"against a {ov['default_rate_pct']:.1f}% portfolio average."),
         "so_what": (f"The <30k band is only {100 * lo.accounts / ov['accounts']:.1f}% of accounts, so a tighter "
                     "income-based cap or pricing floor cuts losses with little volume loss; the 30-60k band "
-                    f"({inc.loc['30-60k'].default_rate_pct:.1f}%) is where most excess defaults actually sit.")})
+                    f"({100 * inc.loc['30-60k'].accounts / ov['accounts']:.1f}%) is where most excess defaults actually sit.")})
 
     lt = rows("by_loan_type").set_index("loan_type")
     m = lt.loc["Mortgage"]
